@@ -423,19 +423,20 @@ def _compute_spectra6_lut_table(mode=PHOTO, size=LUT_SIZE, params=None):
             )
         base_sat = p["photo_saturation"]
 
-    # Skin-tone chroma protection
+    # Skin-tone chroma protection (25°-65° hue window, low-to-moderate chroma)
     skin_hue_w = np.exp(-0.5 * ((hue_deg - 45.0) / 22.0) ** 2)
     skin_chroma_w = np.clip(1.0 - np.maximum(0.0, C - 0.14) / 0.08, 0.0, 1.0)
     skin_mask = skin_hue_w * skin_chroma_w
     sat_scale = 1.0 + (base_sat - 1.0) * (1.0 - 0.65 * skin_mask)
     C = C * sat_scale
 
-    # Soft-knee OKLab chroma compression
+    # Soft-knee OKLab chroma compression (50% gentler inside the skin locus)
     gamut_compress = p["gamut_compress"]
     if gamut_compress > 0.0:
         knee_c = 0.16
         excess = np.maximum(0.0, C - knee_c)
-        C = np.where(C > knee_c, knee_c + excess / (1.0 + gamut_compress * (excess / 0.16)), C)
+        effective_compress = gamut_compress * (1.0 - 0.50 * skin_mask)
+        C = np.where(C > knee_c, knee_c + excess / (1.0 + effective_compress * (excess / 0.16)), C)
 
     a = C * np.cos(hue)
     b_ok = C * np.sin(hue)
@@ -514,7 +515,7 @@ def _lut_cache_path(mode, size, params):
     """Parameter-hashed .npy path so any constant or device.json tweak automatically invalidates."""
     p = params or _resolve_lut_params()
     sig = (
-        f"lut_v3|{mode}|{size}|{p['shadow_lift']:.4f}|{p['mid_lift']:.4f}|{p['lift_knee']:.4f}|"
+        f"lut_v4|{mode}|{size}|{p['shadow_lift']:.4f}|{p['mid_lift']:.4f}|{p['lift_knee']:.4f}|"
         f"{p['blue_darken']:.4f}|{p['green_darken']:.4f}|{p['vivid_gamma']:.4f}|"
         f"{p['photo_saturation']:.4f}|{p['vivid_saturation']:.4f}|{p['gamut_compress']:.4f}|"
         f"{WHITE_POINT_MULTS}|{p['highlight_clip']}"
@@ -705,12 +706,17 @@ def _sharpen_edges(indices, pixels, rgb, palette, neutral_inks, edge_range=64, t
 
 
 def _lock_hybrid_ui(indices, orig_pixels, palette):
-    """Protect crisp typography, zero-blur text halos, and pure-primary UI accents over dithered photos."""
+    """Protect crisp typography, zero-blur text halos (with 1px anti-tooth buffer), and UI accents."""
     pure = np.array(palette["pure"], dtype=np.int32)
-    neutral_inks = set(_neutral_inks(palette))
+    neutral_inks = list(_neutral_inks(palette))
+    neutral_set = set(neutral_inks)
     out = indices.copy()
 
-    h, _w, _ = orig_pixels.shape
+    h, w, _ = orig_pixels.shape
+    core_mask = np.zeros((h, w), dtype=np.uint8)
+    nearest_map = np.zeros((h, w), dtype=np.uint8)
+    min_dist_map = np.empty((h, w), dtype=np.int32)
+
     for y0 in range(0, h, 120):
         band = orig_pixels[y0:y0 + 120].astype(np.int32)
         diff = band[:, :, None, :] - pure[None, None, :, :]
@@ -718,18 +724,52 @@ def _lock_hybrid_ui(indices, orig_pixels, palette):
         nearest = dist_sq.argmin(axis=-1)
         min_dist = dist_sq.min(axis=-1)
 
-        is_neutral_ink = np.isin(nearest, list(neutral_inks))
+        is_neutral_ink = np.isin(nearest, neutral_inks)
         thresh_sq = np.where(is_neutral_ink, 22 * 22, 28 * 28)
         lock_mask = min_dist <= thresh_sq
+
+        core_mask[y0:y0 + 120] = lock_mask.astype(np.uint8) * 255
+        nearest_map[y0:y0 + 120] = nearest.astype(np.uint8)
+        min_dist_map[y0:y0 + 120] = min_dist
+
         out_band = out[y0:y0 + 120]
         out_band[lock_mask] = nearest[lock_mask].astype(np.uint8)
+
+    # 1px anti-tooth dilation around locked UI elements to block stray dither dots on halo rims
+    dilated = np.asarray(
+        Image.fromarray(core_mask, "L").filter(ImageFilter.MaxFilter(3)),
+        dtype=np.uint8,
+    )
+    ring_mask = (dilated > 0) & (core_mask == 0)
+    if np.any(ring_mask):
+        # Seal 1px anti-aliased UI border fringes to their nearest pure ink
+        fringe = ring_mask & (min_dist_map <= 55 * 55)
+        out[fringe] = nearest_map[fringe]
+
+        # Strip stray chromatic dither spikes from low-chroma photo pixels touching white halos
+        if len(neutral_inks) >= 2:
+            luma_of = lambda c: c[0] * 0.299 + c[1] * 0.587 + c[2] * 0.114
+            black_idx = min(neutral_inks, key=lambda i: luma_of(pure[i]))
+            white_idx = max(neutral_inks, key=lambda i: luma_of(pure[i]))
+            ring_rgb = orig_pixels[ring_mask].astype(np.int16)
+            ring_chroma = ring_rgb.max(axis=-1) - ring_rgb.min(axis=-1)
+            ring_out = out[ring_mask]
+            chromatic_spike = (ring_chroma < 32) & (~np.isin(ring_out, list(neutral_set)))
+            if np.any(chromatic_spike):
+                spike_luma = (
+                    ring_rgb[chromatic_spike, 0] * 0.299
+                    + ring_rgb[chromatic_spike, 1] * 0.587
+                    + ring_rgb[chromatic_spike, 2] * 0.114
+                )
+                ring_out[chromatic_spike] = np.where(spike_luma < 140.0, black_idx, white_idx)
+                out[ring_mask] = ring_out
 
     return _sharpen_edges(
         out,
         orig_pixels,
         orig_pixels.astype(np.float32),
         palette,
-        list(neutral_inks),
+        neutral_inks,
         edge_range=64,
         text_threshold=168,
         neutral_chroma=28,
