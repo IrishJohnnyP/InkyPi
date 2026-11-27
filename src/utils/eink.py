@@ -230,6 +230,7 @@ def _resolve_lut_params(image_settings=None, settings=None, resolution=None):
         "vivid_gamma": _number(merged.get("vivid_gamma"), VIVID_GAMMA, 0.50, 1.50),
         "photo_saturation": _number(merged.get("photo_saturation"), PHOTO_SATURATION, 0.50, 1.80),
         "vivid_saturation": _number(merged.get("vivid_saturation"), VIVID_SATURATION, 0.50, 2.00),
+        "photo_contrast": _number(merged.get("photo_contrast"), PHOTO_CONTRAST, 0.50, 1.50),
         "gamut_compress": _number(merged.get("gamut_compress"), GAMUT_COMPRESS_STRENGTH, 0.0, 1.50),
         "highlight_clip": highlight_clip,
         "denoise_strength": _number(merged.get("denoise_strength"), PHOTO_DENOISE_STRENGTH, 0.0, 1.0),
@@ -331,8 +332,8 @@ def _smooth_flat_areas(image, strength=PHOTO_DENOISE_STRENGTH, edge_threshold=PH
     diff = np.abs(orig - blur).max(axis=-1, keepdims=True)
     max_w = int(round(strength * 256.0))
     denom = max(1, int(edge_threshold))
-    weight = np.clip(((denom - (diff - 5)) * max_w) // denom, 0, max_w)
-    out = orig + ((weight * (blur - orig)) >> 8)
+    weight = np.clip(((denom - (diff - 5)) * max_w) // denom, 0, max_w).astype(np.int32)
+    out = orig.astype(np.int32) + ((weight * (blur - orig)) >> 8)
     return Image.fromarray(np.clip(out, 0, 255).astype(np.uint8), "RGB")
 
 
@@ -809,10 +810,10 @@ def render_indices(image, palette, mode, saturation=None, plan=None, resolution=
     image = image.convert("RGB")
     orig_pixels = np.asarray(image, dtype=np.uint8) if mode == HYBRID else None
 
-    if mode == PHOTO:
+    if mode in (PHOTO, HYBRID):
         image = _smooth_flat_areas(image, strength=params["denoise_strength"])
-        if PHOTO_CONTRAST != 1.0:
-            image = ImageEnhance.Contrast(image).enhance(PHOTO_CONTRAST)
+        if params["photo_contrast"] != 1.0:
+            image = ImageEnhance.Contrast(image).enhance(params["photo_contrast"])
 
     if mode in (PHOTO, VIVID):
         image = _sharpen_photo_details(
@@ -858,8 +859,10 @@ def perceived_palette(palette, resolution=None):
     return np.clip(measured / np.maximum(white, 1) * 255.0, 0, 255)
 
 
-def simulate(image, palette, mode, saturation=None, resolution=None):
+def simulate(image, palette, mode, saturation=None, resolution=None, plan=None, image_settings=None):
     """What the panel will look like (calibrated ink colours, normalised to the paper white)."""
     res = resolution or image.size
-    indices = render_indices(image, palette, mode, saturation=saturation, resolution=res)
+    if plan is None and image_settings is not None:
+        plan = {"resolution": res, "lut_params": _resolve_lut_params(image_settings=image_settings, resolution=res)}
+    indices = render_indices(image, palette, mode, saturation=saturation, plan=plan, resolution=res)
     return Image.fromarray(perceived_palette(palette, resolution=res).astype(np.uint8)[indices], "RGB")
