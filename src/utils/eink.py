@@ -34,16 +34,16 @@ PHOTO_SHADOW_LIFT = 0.10
 PHOTO_MID_LIFT = 0.03
 PHOTO_LIFT_KNEE = 0.70
 PHOTO_BLUE_DARKEN = 0.18
-PHOTO_GREEN_DARKEN = 0.08
+PHOTO_GREEN_DARKEN = 0.02
 VIVID_GAMMA = 0.88
 PHOTO_SATURATION = 1.12
 VIVID_SATURATION = 1.22
 PHOTO_CONTRAST = 1.00
-PHOTO_DENOISE_STRENGTH = 0.65
-PHOTO_DENOISE_EDGE = 18
-PHOTO_SHARPEN_RADIUS = 1.0
-PHOTO_SHARPEN_PERCENT = 45
-PHOTO_SHARPEN_THRESHOLD = 4
+PHOTO_DENOISE_STRENGTH = 0.35
+PHOTO_DENOISE_EDGE = 12
+PHOTO_SHARPEN_RADIUS = 0.9
+PHOTO_SHARPEN_PERCENT = 65
+PHOTO_SHARPEN_THRESHOLD = 2
 GAMUT_COMPRESS_STRENGTH = 0.40
 WHITE_POINT_MULTS = (1.00, 1.00, 1.00)
 HIGHLIGHT_CLIP = 246
@@ -92,15 +92,15 @@ CALIBRATED_PERCEIVED = np.array([
 
 PANEL_PROFILES = {
     (1600, 1200): {
-        "sharpen_radius": 1.0,
-        "sharpen_percent": 45,
-        "sharpen_threshold": 4,
+        "sharpen_radius": 0.9,
+        "sharpen_percent": 65,
+        "sharpen_threshold": 2,
         "perceived": CALIBRATED_PERCEIVED,
     },
     (800, 480): {
         "sharpen_radius": 0.8,
-        "sharpen_percent": 35,
-        "sharpen_threshold": 4,
+        "sharpen_percent": 50,
+        "sharpen_threshold": 2,
         "perceived": np.array([
             [18, 20, 22],
             [255, 255, 255],
@@ -234,6 +234,7 @@ def _resolve_lut_params(image_settings=None, settings=None, resolution=None):
         "gamut_compress": _number(merged.get("gamut_compress"), GAMUT_COMPRESS_STRENGTH, 0.0, 1.50),
         "highlight_clip": highlight_clip,
         "denoise_strength": _number(merged.get("denoise_strength"), PHOTO_DENOISE_STRENGTH, 0.0, 1.0),
+        "denoise_edge": int(round(_number(merged.get("denoise_edge"), PHOTO_DENOISE_EDGE, 4, 48))),
         "sharpen_radius": _number(merged.get("sharpen_radius"), profile["sharpen_radius"], 0.0, 3.0),
         "sharpen_percent": int(round(_number(merged.get("sharpen_percent"), profile["sharpen_percent"], 0, 150))),
         "sharpen_threshold": int(round(_number(merged.get("sharpen_threshold"), profile["sharpen_threshold"], 0, 32))),
@@ -323,7 +324,7 @@ def _white_index(palette):
 
 
 def _smooth_flat_areas(image, strength=PHOTO_DENOISE_STRENGTH, edge_threshold=PHOTO_DENOISE_EDGE):
-    """Low-RAM integer edge-preserving denoise: smooths grain in flat areas while keeping edges sharp."""
+    """Low-RAM integer edge-preserving denoise: smooths grain in flat areas while keeping fine texture sharp."""
     if strength <= 0.0:
         return image
     blurred = image.filter(ImageFilter.BoxBlur(1))
@@ -332,7 +333,7 @@ def _smooth_flat_areas(image, strength=PHOTO_DENOISE_STRENGTH, edge_threshold=PH
     diff = np.abs(orig - blur).max(axis=-1, keepdims=True)
     max_w = int(round(strength * 256.0))
     denom = max(1, int(edge_threshold))
-    weight = np.clip(((denom - (diff - 5)) * max_w) // denom, 0, max_w).astype(np.int32)
+    weight = np.clip(((denom - (diff - 4)) * max_w) // denom, 0, max_w).astype(np.int32)
     out = orig.astype(np.int32) + ((weight * (blur - orig)) >> 8)
     return Image.fromarray(np.clip(out, 0, 255).astype(np.uint8), "RGB")
 
@@ -461,10 +462,10 @@ def _compute_spectra6_lut_table(mode=PHOTO, size=LUT_SIZE, params=None):
         b_shadow_target = np.minimum(g * 0.94, r + 0.055)
         b = b + dark_shadow_mask * (b_shadow_target - b)
 
-        # 2. Keep greens & blue-greens/teals strictly inside the Black-Green-White-Yellow
-        #    tetrahedron: preserve R for subtle highlight/midtone/shadow shading, while bounding
-        #    B by BOTH the Black-Green-White plane and (R + 0.055) so Floyd-Steinberg never
-        #    injects Blue ink dots (since all non-blue Spectra 6 inks satisfy B - R <= 18/255).
+        # 2. Project greens & teals onto the exact Black [15,18,20] — Green [36,108,54] —
+        #    White [255,255,255] plane (r_spine, b_spine) so cool/emerald greens keep true
+        #    green hue (without yellow/olive drift) and subtle highlights mix White smoothly
+        #    into Green with zero Blue dots, while warm yellow-greens keep their higher R.
         gr_excess = np.maximum(0.0, g - r)
         gr_rel = np.clip((gr_excess / np.maximum(g, 1e-4) - 0.14) / 0.16, 0.0, 1.0)
         gr_abs = np.clip((gr_excess - 0.008) / 0.016, 0.0, 1.0)
@@ -474,22 +475,32 @@ def _compute_spectra6_lut_table(mode=PHOTO, size=LUT_SIZE, params=None):
         green_darken = p["green_darken"]
         g_adj = g * (1.0 - green_darken * green_dom) if green_darken > 0.0 else g
 
-        g_ink = 108.0 / 255.0
-        b_ink = 54.0 / 255.0
-        g_blk = 18.0 / 255.0
-        b_blk = 20.0 / 255.0
+        r_blk, g_blk, b_blk = 15.0 / 255.0, 18.0 / 255.0, 20.0 / 255.0
+        r_ink, g_ink, b_ink = 36.0 / 255.0, 108.0 / 255.0, 54.0 / 255.0
         t_shadow = np.clip((g_adj - g_blk) / (g_ink - g_blk), 0.0, 1.0)
         t_high = np.clip((g_adj - g_ink) / (1.0 - g_ink), 0.0, 1.0)
-        b_plane = np.where(
+
+        r_spine = np.where(
+            g_adj <= g_ink,
+            r_blk + t_shadow * (r_ink - r_blk),
+            r_ink + t_high * (1.0 - r_ink),
+        )
+        b_spine = np.where(
             g_adj <= g_ink,
             b_blk + t_shadow * (b_ink - b_blk),
             b_ink + t_high * (1.0 - b_ink),
         )
-        r_clean = np.minimum(r, 0.88 * g_adj)
-        b_clean = np.minimum(b, np.minimum(r_clean + 0.055, b_plane))
-        r = r + green_dom * (r_clean - r)
+
+        # Keep cool/neutral greens on (r_spine, b_spine); allow genuinely warm yellow-greens
+        # (where input r > b) to retain higher R for Green + Yellow + White dithering.
+        warm_green_bias = np.clip((r - b) / 0.12, 0.0, 1.0)
+        r_warm_max = np.maximum(r_spine, 0.88 * g_adj)
+        r_target = r_spine + warm_green_bias * (np.clip(r, r_spine, r_warm_max) - r_spine)
+        b_target = np.minimum(b_spine, r_target + 0.072)
+
+        r = r + green_dom * (r_target - r)
         g = g + green_dom * (g_adj - g)
-        b = b + green_dom * (b_clean - b)
+        b = b + green_dom * (b_target - b)
 
         # 3. Keep true blue-dominant pixels (denim, sky, water, navy) on Blue + Black + White
         #    (R <= 0.72 * G) so Floyd-Steinberg never injects Red dots that cause a purple cast,
@@ -546,7 +557,7 @@ def _lut_cache_path(mode, size, params):
     """Parameter-hashed .npy path so any constant or device.json tweak automatically invalidates."""
     p = params or _resolve_lut_params()
     sig = (
-        f"lut_v8|{mode}|{size}|{p['shadow_lift']:.4f}|{p['mid_lift']:.4f}|{p['lift_knee']:.4f}|"
+        f"lut_v9|{mode}|{size}|{p['shadow_lift']:.4f}|{p['mid_lift']:.4f}|{p['lift_knee']:.4f}|"
         f"{p['blue_darken']:.4f}|{p['green_darken']:.4f}|{p['vivid_gamma']:.4f}|"
         f"{p['photo_saturation']:.4f}|{p['vivid_saturation']:.4f}|{p['gamut_compress']:.4f}|"
         f"{WHITE_POINT_MULTS}|{p['highlight_clip']}"
@@ -841,7 +852,11 @@ def render_indices(image, palette, mode, saturation=None, plan=None, resolution=
     orig_pixels = np.asarray(image, dtype=np.uint8) if mode == HYBRID else None
 
     if mode in (PHOTO, HYBRID):
-        image = _smooth_flat_areas(image, strength=params["denoise_strength"])
+        image = _smooth_flat_areas(
+            image,
+            strength=params["denoise_strength"],
+            edge_threshold=params["denoise_edge"],
+        )
         if params["photo_contrast"] != 1.0:
             image = ImageEnhance.Contrast(image).enhance(params["photo_contrast"])
 
