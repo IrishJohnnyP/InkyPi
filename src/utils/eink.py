@@ -34,7 +34,7 @@ PHOTO_SHADOW_LIFT = 0.10
 PHOTO_MID_LIFT = 0.03
 PHOTO_LIFT_KNEE = 0.70
 PHOTO_BLUE_DARKEN = 0.18
-PHOTO_GREEN_DARKEN = 0.05
+PHOTO_GREEN_DARKEN = 0.04
 VIVID_GAMMA = 0.88
 PHOTO_SATURATION = 1.12
 VIVID_SATURATION = 1.22
@@ -466,14 +466,16 @@ def _compute_spectra6_lut_table(mode=PHOTO, size=LUT_SIZE, params=None):
         r_blue_clean = np.minimum(r, g * 0.72)
         r = r + blue_align * (r_blue_clean - r)
 
-        # Keep green- and teal-dominant pixels (foliage, grass, teal fabrics) on the clean
-        # Green + Black + Yellow/White axis so Floyd-Steinberg never substitutes Blue ink dots.
+        # Keep green- and teal-dominant pixels (including dark shadows in foliage & teal fabric)
+        # on the Green + Black + Yellow/White axis, matching physical Green ink's B/G balance
+        # so Floyd-Steinberg never substitutes Blue ink dots in dark greens.
         max_rb = np.maximum(r, b)
-        green_dom = np.clip((g - max_rb) / 0.04, 0.0, 1.0)
+        green_excess = np.maximum(0.0, g - max_rb - 0.006)
+        green_dom = np.clip(green_excess / np.maximum(0.012, 0.06 * g), 0.0, 1.0)
         green_darken = p["green_darken"]
         g_adj = g * (1.0 - green_darken * green_dom) if green_darken > 0.0 else g
         pastel = np.clip((g_adj - 0.68) / 0.32, 0.0, 1.0)
-        b_clean = g_adj * (0.14 + 0.55 * pastel)
+        b_clean = g_adj * (0.34 + 0.45 * pastel)
         warm_offset = np.clip(r - b, 0.0, 0.25 * g_adj)
         r_clean = np.minimum(b_clean + warm_offset, 0.85 * g_adj)
         r = r + green_dom * (r_clean - r)
@@ -518,7 +520,7 @@ def _lut_cache_path(mode, size, params):
     """Parameter-hashed .npy path so any constant or device.json tweak automatically invalidates."""
     p = params or _resolve_lut_params()
     sig = (
-        f"lut_v5|{mode}|{size}|{p['shadow_lift']:.4f}|{p['mid_lift']:.4f}|{p['lift_knee']:.4f}|"
+        f"lut_v6|{mode}|{size}|{p['shadow_lift']:.4f}|{p['mid_lift']:.4f}|{p['lift_knee']:.4f}|"
         f"{p['blue_darken']:.4f}|{p['green_darken']:.4f}|{p['vivid_gamma']:.4f}|"
         f"{p['photo_saturation']:.4f}|{p['vivid_saturation']:.4f}|{p['gamut_compress']:.4f}|"
         f"{WHITE_POINT_MULTS}|{p['highlight_clip']}"
