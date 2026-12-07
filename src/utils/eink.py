@@ -448,26 +448,26 @@ def _compute_spectra6_lut_table(mode=PHOTO, size=LUT_SIZE, params=None):
     b = _linear_to_srgb(b_out)
 
     if mode in (PHOTO, HYBRID, VIVID):
-        # 1. Gently neutralize mild cool/sky tint in dark shadows (luma < 0.26, 0 < B - G < 0.14)
-        #    so shaded corners dither with Black + Green rather than Blue dots, without flattening
-        #    dark shadow tonal gradations or affecting saturated dark navy (B - G >= 0.14).
+        # 1. Strip mild cool/sky tint from dark shadows (luma < 0.30, 0 < B - G < 0.15)
+        #    while keeping B <= R + 0.055 so dark corners dither with Black + Green
+        #    rather than Blue dots (leaving saturated dark navy B - G >= 0.15 untouched).
         luma_now = r * 0.299 + g * 0.587 + b * 0.114
         cool_excess = np.maximum(0.0, b - g)
         dark_shadow_mask = (
-            np.clip((0.26 - luma_now) / 0.10, 0.0, 1.0)
-            * np.clip(cool_excess / 0.02, 0.0, 1.0)
-            * np.clip((0.14 - cool_excess) / 0.06, 0.0, 1.0)
+            np.clip((0.30 - luma_now) / 0.12, 0.0, 1.0)
+            * np.clip(cool_excess / 0.015, 0.0, 1.0)
+            * np.clip((0.15 - cool_excess) / 0.06, 0.0, 1.0)
         )
-        b = b + dark_shadow_mask * (g * 0.97 - b)
+        b_shadow_target = np.minimum(g * 0.94, r + 0.055)
+        b = b + dark_shadow_mask * (b_shadow_target - b)
 
-        # 2. Align greens & green-dominant teals (R < 0.78*G, B - G <= 0.16) to the
-        #    Black [15,18,20] — Green [36,108,54] — White [255,255,255] gamut plane:
-        #    - Preserves R (lightness/desaturation cues) so subtle shading and folds stay intact.
-        #    - Caps B onto the Black-Green-White plane (starting at G=108/255=0.424) so
-        #      highlights mix White smoothly into Green while blocking Blue ink dots.
+        # 2. Keep greens & blue-greens/teals strictly inside the Black-Green-White-Yellow
+        #    tetrahedron: preserve R for subtle highlight/midtone/shadow shading, while bounding
+        #    B by BOTH the Black-Green-White plane and (R + 0.055) so Floyd-Steinberg never
+        #    injects Blue ink dots (since all non-blue Spectra 6 inks satisfy B - R <= 18/255).
         gr_excess = np.maximum(0.0, g - r)
-        gr_rel = np.clip((gr_excess / np.maximum(g, 1e-4) - 0.22) / 0.23, 0.0, 1.0)
-        gr_abs = np.clip((gr_excess - 0.015) / 0.025, 0.0, 1.0)
+        gr_rel = np.clip((gr_excess / np.maximum(g, 1e-4) - 0.14) / 0.16, 0.0, 1.0)
+        gr_abs = np.clip((gr_excess - 0.008) / 0.016, 0.0, 1.0)
         not_true_blue = np.clip((0.16 - (b - g)) / 0.08, 0.0, 1.0)
         green_dom = gr_rel * gr_abs * not_true_blue
 
@@ -485,8 +485,8 @@ def _compute_spectra6_lut_table(mode=PHOTO, size=LUT_SIZE, params=None):
             b_blk + t_shadow * (b_ink - b_blk),
             b_ink + t_high * (1.0 - b_ink),
         )
-        b_clean = np.minimum(b, b_plane)
-        r_clean = np.minimum(r, 0.85 * g_adj)
+        r_clean = np.minimum(r, 0.88 * g_adj)
+        b_clean = np.minimum(b, np.minimum(r_clean + 0.055, b_plane))
         r = r + green_dom * (r_clean - r)
         g = g + green_dom * (g_adj - g)
         b = b + green_dom * (b_clean - b)
@@ -546,7 +546,7 @@ def _lut_cache_path(mode, size, params):
     """Parameter-hashed .npy path so any constant or device.json tweak automatically invalidates."""
     p = params or _resolve_lut_params()
     sig = (
-        f"lut_v7|{mode}|{size}|{p['shadow_lift']:.4f}|{p['mid_lift']:.4f}|{p['lift_knee']:.4f}|"
+        f"lut_v8|{mode}|{size}|{p['shadow_lift']:.4f}|{p['mid_lift']:.4f}|{p['lift_knee']:.4f}|"
         f"{p['blue_darken']:.4f}|{p['green_darken']:.4f}|{p['vivid_gamma']:.4f}|"
         f"{p['photo_saturation']:.4f}|{p['vivid_saturation']:.4f}|{p['gamut_compress']:.4f}|"
         f"{WHITE_POINT_MULTS}|{p['highlight_clip']}"
