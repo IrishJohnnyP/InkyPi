@@ -466,10 +466,15 @@ def _compute_spectra6_lut_table(mode=PHOTO, size=LUT_SIZE, params=None):
         r_blue_clean = np.minimum(r, g * 0.72)
         r = r + blue_align * (r_blue_clean - r)
 
-        # Pull green- and blue-green/teal-dominant pixels onto the clean Green+Black+White/Yellow axis
-        # so spots where B approaches G never accumulate excess Blue error and drop Blue ink dots.
-        max_rb = np.maximum(r, b)
-        green_dom = np.clip((g - max_rb - 0.004) / 0.028, 0.0, 1.0)
+        # Lock both pure greens (g > b) and green-dominant teals (r << g with b <= g + 0.035)
+        # onto the clean Green + Black + White/Yellow axis so teal sheen spots and dark
+        # green shadow folds never overflow Blue error and drop Blue ink dots.
+        gr_excess = np.maximum(0.0, g - r)
+        gr_rel = np.clip((gr_excess / np.maximum(g, 1e-4) - 0.18) / 0.22, 0.0, 1.0)
+        gr_abs = np.clip((gr_excess - 0.015) / 0.025, 0.0, 1.0)
+        not_true_blue = np.clip((0.075 - (b - g)) / 0.040, 0.0, 1.0)
+        green_dom = gr_rel * gr_abs * not_true_blue
+
         green_darken = p["green_darken"]
         g_adj = g * (1.0 - green_darken * green_dom) if green_darken > 0.0 else g
         pastel = np.clip((g_adj - 0.68) / 0.32, 0.0, 1.0)
