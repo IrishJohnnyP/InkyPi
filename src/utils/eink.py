@@ -447,7 +447,53 @@ def _compute_spectra6_lut_table(mode=PHOTO, size=LUT_SIZE, params=None):
     g = _linear_to_srgb(g_out)
     b = _linear_to_srgb(b_out)
 
-    if mode in (PHOTO, HYBRID):
+    if mode in (PHOTO, HYBRID, VIVID):
+        # 1. Gently neutralize mild cool/sky tint in dark shadows (luma < 0.26, 0 < B - G < 0.14)
+        #    so shaded corners dither with Black + Green rather than Blue dots, without flattening
+        #    dark shadow tonal gradations or affecting saturated dark navy (B - G >= 0.14).
+        luma_now = r * 0.299 + g * 0.587 + b * 0.114
+        cool_excess = np.maximum(0.0, b - g)
+        dark_shadow_mask = (
+            np.clip((0.26 - luma_now) / 0.10, 0.0, 1.0)
+            * np.clip(cool_excess / 0.02, 0.0, 1.0)
+            * np.clip((0.14 - cool_excess) / 0.06, 0.0, 1.0)
+        )
+        b = b + dark_shadow_mask * (g * 0.97 - b)
+
+        # 2. Align greens & green-dominant teals (R < 0.78*G, B - G <= 0.16) to the
+        #    Black [15,18,20] — Green [36,108,54] — White [255,255,255] gamut plane:
+        #    - Preserves R (lightness/desaturation cues) so subtle shading and folds stay intact.
+        #    - Caps B onto the Black-Green-White plane (starting at G=108/255=0.424) so
+        #      highlights mix White smoothly into Green while blocking Blue ink dots.
+        gr_excess = np.maximum(0.0, g - r)
+        gr_rel = np.clip((gr_excess / np.maximum(g, 1e-4) - 0.22) / 0.23, 0.0, 1.0)
+        gr_abs = np.clip((gr_excess - 0.015) / 0.025, 0.0, 1.0)
+        not_true_blue = np.clip((0.16 - (b - g)) / 0.08, 0.0, 1.0)
+        green_dom = gr_rel * gr_abs * not_true_blue
+
+        green_darken = p["green_darken"]
+        g_adj = g * (1.0 - green_darken * green_dom) if green_darken > 0.0 else g
+
+        g_ink = 108.0 / 255.0
+        b_ink = 54.0 / 255.0
+        g_blk = 18.0 / 255.0
+        b_blk = 20.0 / 255.0
+        t_shadow = np.clip((g_adj - g_blk) / (g_ink - g_blk), 0.0, 1.0)
+        t_high = np.clip((g_adj - g_ink) / (1.0 - g_ink), 0.0, 1.0)
+        b_plane = np.where(
+            g_adj <= g_ink,
+            b_blk + t_shadow * (b_ink - b_blk),
+            b_ink + t_high * (1.0 - b_ink),
+        )
+        b_clean = np.minimum(b, b_plane)
+        r_clean = np.minimum(r, 0.85 * g_adj)
+        r = r + green_dom * (r_clean - r)
+        g = g + green_dom * (g_adj - g)
+        b = b + green_dom * (b_clean - b)
+
+        # 3. Keep true blue-dominant pixels (denim, sky, water, navy) on Blue + Black + White
+        #    (R <= 0.72 * G) so Floyd-Steinberg never injects Red dots that cause a purple cast,
+        #    while leaving intentional purples/violets (r > g + 0.10) untouched.
         max_rg = np.maximum(r, g)
         blue_dom = np.clip((b - max_rg) / 0.25, 0.0, 1.0)
         blue_darken = p["blue_darken"]
@@ -458,36 +504,13 @@ def _compute_spectra6_lut_table(mode=PHOTO, size=LUT_SIZE, params=None):
             r *= darken
             g *= darken
             b *= darken
-        # Keep blue-dominant pixels (denim, sky, water) on the clean Blue+Black+White axis
-        # (R <= 0.72 * G) so Floyd-Steinberg never injects Red dither dots that cause a purple cast,
-        # while leaving intentional purples/violets (r > g + 0.10) untouched.
         not_purple = np.clip(1.0 - np.maximum(0.0, r - g) / 0.10, 0.0, 1.0)
         blue_align = np.clip((b - np.maximum(r, g)) / 0.12, 0.0, 1.0) * not_purple
         r_blue_clean = np.minimum(r, g * 0.72)
         r = r + blue_align * (r_blue_clean - r)
 
-        # Lock both pure greens (g > b) and green-dominant teals (r << g with b <= g + 0.035)
-        # onto the clean Green + Black + White/Yellow axis so teal sheen spots and dark
-        # green shadow folds never overflow Blue error and drop Blue ink dots.
-        gr_excess = np.maximum(0.0, g - r)
-        gr_rel = np.clip((gr_excess / np.maximum(g, 1e-4) - 0.18) / 0.22, 0.0, 1.0)
-        gr_abs = np.clip((gr_excess - 0.015) / 0.025, 0.0, 1.0)
-        not_true_blue = np.clip((0.075 - (b - g)) / 0.040, 0.0, 1.0)
-        green_dom = gr_rel * gr_abs * not_true_blue
-
-        green_darken = p["green_darken"]
-        g_adj = g * (1.0 - green_darken * green_dom) if green_darken > 0.0 else g
-        pastel = np.clip((g_adj - 0.68) / 0.32, 0.0, 1.0)
-        b_clean = g_adj * (0.18 + 0.55 * pastel)
-        warm_offset = np.clip(r - b, 0.0, 0.25 * g_adj)
-        r_clean = np.minimum(b_clean + warm_offset, 0.85 * g_adj)
-        r = r + green_dom * (r_clean - r)
-        g = g + green_dom * (g_adj - g)
-        b = b + green_dom * (b_clean - b)
-
-        # Keep low-chroma beige, parchment, and light brown (r > g > b with yellow-warm balance)
-        # on the White + Yellow + Black dither axis instead of injecting Red ink dots (which look orange).
-        # Excludes pinkish skin tones (where r - g > g - b) and saturated oranges/reds (r - g >= 0.19).
+        # 4. Keep low-chroma beige, parchment, and light brown on White + Yellow + Black
+        #    instead of injecting Red ink dots (which look orange).
         rg_diff = np.maximum(0.0, r - g)
         gb_diff = np.maximum(0.0, g - b)
         rb_diff = np.maximum(0.0, r - b)
@@ -523,7 +546,7 @@ def _lut_cache_path(mode, size, params):
     """Parameter-hashed .npy path so any constant or device.json tweak automatically invalidates."""
     p = params or _resolve_lut_params()
     sig = (
-        f"lut_v5|{mode}|{size}|{p['shadow_lift']:.4f}|{p['mid_lift']:.4f}|{p['lift_knee']:.4f}|"
+        f"lut_v7|{mode}|{size}|{p['shadow_lift']:.4f}|{p['mid_lift']:.4f}|{p['lift_knee']:.4f}|"
         f"{p['blue_darken']:.4f}|{p['green_darken']:.4f}|{p['vivid_gamma']:.4f}|"
         f"{p['photo_saturation']:.4f}|{p['vivid_saturation']:.4f}|{p['gamut_compress']:.4f}|"
         f"{WHITE_POINT_MULTS}|{p['highlight_clip']}"
